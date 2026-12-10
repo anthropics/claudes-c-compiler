@@ -57,6 +57,13 @@ pub struct Driver {
     /// Used to define __OPTIMIZE_SIZE__ predefined macro.
     pub(super) optimize_size: bool,
     pub(super) verbose: bool,
+    /// Whether COOL inputs are compiled with the conservative garbage
+    /// collector (--cool-gc). Only affects COOL (.cl / -x cool) inputs;
+    /// the COOL frontend emits `#define COOL_GC 1` into the generated C,
+    /// which routes runtime allocations through the collector. Pure C
+    /// compilations ignore the flag (with a warning). Default off:
+    /// COOL objects are plain malloc'd and never freed.
+    pub(super) cool_gc: bool,
     pub(super) mode: CompileMode,
     pub(super) debug_info: bool,
     pub(super) defines: Vec<CliDefine>,
@@ -247,6 +254,7 @@ impl Driver {
             optimize: false, // Only set to true when user explicitly passes -O1 or higher
             optimize_size: false,
             verbose: false,
+            cool_gc: false,
             mode: CompileMode::Full,
             debug_info: false,
             defines: Vec::new(),
@@ -316,6 +324,12 @@ impl Driver {
             return Err("No input files".to_string());
         }
 
+        // --cool-gc only applies to COOL inputs; warn rather than silently
+        // ignore it when the command line contains nothing but C/assembly.
+        if self.cool_gc && !self.input_files.iter().any(|f| self.is_cool_source(f)) {
+            eprintln!("warning: --cool-gc has no effect: no COOL input files");
+        }
+
         // Set the thread-local target pointer size for type system queries.
         // Must be done before any CType/IrType size computations.
         crate::common::types::set_target_ptr_size(self.target.ptr_size());
@@ -335,6 +349,17 @@ impl Driver {
 
     fn run_preprocess_only(&self) -> Result<(), String> {
         for input_file in &self.input_files {
+            if self.is_cool_source(input_file) {
+                // -E on COOL source emits the generated C.
+                let generated = self.cool_generated_c(input_file)?;
+                if self.output_path_set {
+                    std::fs::write(&self.output_path, &generated)
+                        .map_err(|e| format!("Cannot write {}: {}", self.output_path, e))?;
+                } else {
+                    print!("{}", generated);
+                }
+                continue;
+            }
             if Self::is_assembly_source(input_file) || self.is_explicit_assembly() {
                 // For .S files, delegate preprocessing to gcc which understands
                 // assembly-specific preprocessor behavior
@@ -556,6 +581,17 @@ impl Driver {
     fn run_assembly_only(&self) -> Result<(), String> {
         for input_file in &self.input_files {
             let out_path = self.output_for_input(input_file);
+            if self.is_cool_source(input_file) {
+                let tmp = self.transpile_cool(input_file)?;
+                let asm = self.compile_to_assembly(tmp.to_str())?;
+                std::fs::write(&out_path, &asm)
+                    .map_err(|e| format!("Cannot write {}: {}", out_path, e))?;
+                self.write_dep_file(input_file, &out_path);
+                if self.verbose {
+                    eprintln!("Assembly output (via COOL frontend): {}", out_path);
+                }
+                continue;
+            }
             // When gcc_m16 feature is enabled, delegate -m16 C compilation to GCC
             #[cfg(feature = "gcc_m16")]
             if self.code16gcc && Self::is_c_source(input_file) {
@@ -582,7 +618,12 @@ impl Driver {
     fn run_object_only(&self) -> Result<(), String> {
         for input_file in &self.input_files {
             let out_path = self.output_for_input(input_file);
-            if Self::is_assembly_source(input_file) || self.is_explicit_assembly() {
+            if self.is_cool_source(input_file) {
+                let tmp = self.transpile_cool(input_file)?;
+                let asm = self.compile_to_assembly(tmp.to_str())?;
+                let extra = self.build_asm_extra_args();
+                self.target.assemble_with_extra(&asm, &out_path, &extra)?;
+            } else if Self::is_assembly_source(input_file) || self.is_explicit_assembly() {
                 // .s/.S files (or -x assembler): pass directly to the assembler
                 self.assemble_source_file(input_file, &out_path)?;
             } else {
@@ -615,6 +656,9 @@ impl Driver {
 
         // TempFile guards ensure cleanup on all exit paths (success, error, panic).
         let mut temp_guards: Vec<TempFile> = Vec::new();
+        // Temporary .c files generated from COOL inputs (kept alive until
+        // linking is done; dropped, and thus deleted, with temp_guards).
+        let mut cool_guards: Vec<TempFile> = Vec::new();
 
         let mut extra_passthrough: Vec<String> = Vec::new();
 
@@ -636,6 +680,19 @@ impl Driver {
                 // at parse time, so add them to the extra passthrough list.
                 extra_passthrough.push(input_file.clone());
             } else {
+                // COOL source: transpile to a temporary .c file, then run
+                // the normal C pipeline on it.
+                if self.is_cool_source(input_file) {
+                    let tmp_c = self.transpile_cool(input_file)?;
+                    let asm = self.compile_to_assembly(tmp_c.to_str())?;
+                    let tmp = TempFile::new("ccc", Self::input_stem(input_file), "o");
+                    let extra = self.build_asm_extra_args();
+                    self.target.assemble_with_extra(&asm, tmp.to_str(), &extra)?;
+                    self.write_dep_file(input_file, &self.output_path);
+                    temp_guards.push(tmp);
+                    cool_guards.push(tmp_c);
+                    continue;
+                }
                 // When gcc_m16 feature is enabled, delegate -m16 C compilation to GCC
                 #[cfg(feature = "gcc_m16")]
                 if self.code16gcc {
@@ -771,6 +828,30 @@ impl Driver {
         } else {
             Self::read_c_source_file(input_file)
         }
+    }
+
+    /// Run the COOL frontend on an input file, returning the generated C.
+    pub(super) fn cool_generated_c(&self, input_file: &str) -> Result<String, String> {
+        let source = Self::read_source(input_file)?;
+        let filename = if input_file == "-" { "<stdin>" } else { input_file };
+        crate::frontend::cool::compile_cool_to_c(&source, filename, self.cool_gc)
+    }
+
+    /// Transpile a COOL input file to a temporary .c file. The returned
+    /// guard deletes the file on drop.
+    pub(super) fn transpile_cool(
+        &self,
+        input_file: &str,
+    ) -> Result<crate::common::temp_files::TempFile, String> {
+        use crate::common::temp_files::TempFile;
+        let generated = self.cool_generated_c(input_file)?;
+        let tmp = TempFile::new("ccc_cool", Self::input_stem(input_file), "c");
+        std::fs::write(tmp.path(), &generated)
+            .map_err(|e| format!("Cannot write {}: {}", tmp, e))?;
+        if self.verbose {
+            eprintln!("COOL frontend: {} -> {}", input_file, tmp);
+        }
+        Ok(tmp)
     }
 
     /// Configure the preprocessor with CLI-defined macros and target.

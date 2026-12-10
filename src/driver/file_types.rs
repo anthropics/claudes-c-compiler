@@ -54,6 +54,14 @@ impl Driver {
         path.ends_with(".c") || path.ends_with(".h") || path.ends_with(".i")
     }
 
+    /// Check if a file is COOL source (.cl), or is forced to COOL with
+    /// `-x cool`. COOL files are transpiled to C by the COOL frontend and
+    /// then compiled through the normal C pipeline.
+    pub(super) fn is_cool_source(&self, path: &str) -> bool {
+        path.ends_with(".cl")
+            || matches!(self.explicit_language.as_deref(), Some("cool"))
+    }
+
     /// Check if a file appears to be a binary object/archive by inspecting magic bytes.
     /// Returns true for ELF files (\x7fELF) and ar archives (!<arch>\n).
     pub(super) fn looks_like_binary_object(path: &str) -> bool {

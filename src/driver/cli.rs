@@ -290,6 +290,11 @@ impl Driver {
                 // Verbose/diagnostic flags
                 "-v" | "--verbose" => self.verbose = true,
 
+                // COOL frontend: compile COOL inputs with the conservative
+                // garbage collector (see COOL.md). Captured explicitly here
+                // so it is not swallowed by the unknown-flag handling below.
+                "--cool-gc" => self.cool_gc = true,
+
                 // Linker library flags: -lfoo
                 arg if arg.starts_with("-l") => {
                     self.linker_ordered_items.push(arg.to_string());

@@ -127,6 +127,30 @@ cargo build --release --features gcc_m16
 When compiled with GCC fallback features enabled, `--version` shows which
 components use GCC (e.g., `Backend: gcc_assembler, gcc_linker`).
 
+### COOL Language Support
+
+Besides C, `ccc` compiles **COOL** (the Classroom Object-Oriented Language
+from Stanford's CS143 course). A COOL frontend in `src/frontend/cool/`
+lexes, parses, and type-checks `.cl` files, transpiles them to C99, and
+feeds the result through the normal pipeline:
+
+```bash
+ccc -o prog prog.cl     # compile and link a COOL program
+ccc -c prog.cl          # compile to prog.o
+ccc -E prog.cl          # print the generated C
+ccc -x cool -o prog prog.txt   # treat an input as COOL regardless of name
+ccc --cool-gc -o prog prog.cl  # ...with a conservative garbage collector
+```
+
+The full core language is supported: classes and single inheritance,
+dynamic and static dispatch, `let`/`case`/`while`/`if`, `new SELF_TYPE`,
+`isvoid`, and the basic classes `Object`, `IO`, `Int`, `Bool`, and `String`.
+Memory is plain `malloc` (never freed) by default; `--cool-gc` opts into
+a conservative mark-and-sweep collector built into the COOL runtime.
+See [COOL.md](COOL.md) for the object representation, the collector, and
+the limitations. Examples and an end-to-end test script live in
+`tests/cool/`.
+
 ## Status
 
 The compiler can build real-world C codebases across all four architectures,

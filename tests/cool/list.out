@@ -1,0 +1,8 @@
+sum = 42
+length = 3
+head = 10
+empty? false
+classify xs: list
+classify 42: int
+classify "hi": string
+isvoid nothing: yes
