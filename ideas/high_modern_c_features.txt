@@ -1,0 +1,141 @@
+Add Modern C Features (C11 / C17 / C23 + GNU extensions)
+=========================================================
+Priority: HIGH (phased; Phase 0-2 first, Phase 3 reserved)
+
+Context:
+CCC is a from-scratch Rust C compiler (x86-64, i686, AArch64, RISC-V 64;
+own frontend, SSA IR, optimizer, assembler, linker). This plan grows it
+from "compiles C89/C99-era code" to "compiles the C people actually write
+now", without breaking what already passes.
+
+Ordering rule: value x testability / semantic risk. Quick, cleanly
+testable wins first; features whose difficulty is mostly undefined /
+implementation-defined behaviour last and explicitly budgeted. UB is
+more than half of what makes a C compiler hard, so every item carries a
+risk note, and differential testing against GCC/Clang only oracles the
+defined part of each feature.
+
+Phase 0: Audit before features (gates everything)
+- Build a feature matrix from the test suites: run GCC torture and
+  c-testsuite grouped by the language feature each test exercises; let
+  the failures, not enthusiasm, set the backlog.
+- Add a --std= flag skeleton (c89/c99/c11/c17/c23/gnu23) that initially
+  only gates diagnostics, so later features land behind the right
+  standard and old code keeps compiling.
+- Oracle: the matrix itself. No feature work starts until "modern C
+  support" is a number, not a claim.
+
+Phase 1: Free wins (lexer / preprocessor / parser only, no IR change)
+- Binary literals 0b1010 (C23). Risk: none.
+- Digit separators 1'000'000 (C23). Risk: none.
+- nullptr, true/false as keywords (C23). Risk: low.
+- #embed (C23): preprocessor to byte array; trivial next to its value
+  for resource embedding. Risk: low.
+- __has_include, __has_c_attribute (C23/GNU). Risk: none.
+- _Static_assert, message optional (C11/C23). Risk: none.
+- Unicode literals u8"...", u'...', U'...' (C11). Risk: medium -
+  execution charset is implementation-defined; document the choice.
+- Labels before declarations / at end of compound statement (C23).
+  Risk: none.
+- Empty initialiser = {} (C23). Risk: low.
+Oracle: c-testsuite C23 lexer/preprocessor cases + one torture file
+per feature.
+
+Phase 2: Type-system features (sema-heavy, IR mostly untouched)
+Builds directly on the typed-AST work (ideas/high_sema_expansion_typed_ast.txt):
+sema already produces ExprTypeMap and ConstMap, which is where most of
+these belong.
+- _Generic (C11): type matching in sema, no runtime cost; real headers
+  need it. Risk: low-medium (matching rules fiddly, not UB).
+- Anonymous structs/unions (C11): member promotion in sema; layout must
+  match the ABI exactly on all four backends. Risk: medium (layout/ABI).
+- typeof / typeof_unqual (C23, GNU earlier): needs canonical type
+  printing in sema; unlocks many macros. Risk: medium.
+- enum with fixed underlying type, enum E : unsigned char (C23):
+  integer promotion rules change, and promotions are where compilers
+  quietly go wrong. Risk: medium-high.
+- [[attributes]] (C23): nodiscard, deprecated, fallthrough, maybe_unused,
+  noreturn. Parse-and-ignore is legal for unknown attributes; implement
+  the diagnostic ones. Risk: low.
+- _Alignas / _Alignof (C11): layout engine; interacts with struct
+  packing and per-backend ABI. Risk: medium-high.
+- constexpr objects (C23): extend the existing SemaConstEval /
+  common/const_eval.rs rather than writing a second evaluator (Phase 4).
+  Risk: medium.
+Oracle: differential layout probes vs GCC (sizes/offsets printed and
+diffed per backend), plus torture. Layout bugs are silent codegen bugs,
+so this phase gets the probe harness, not just pass/fail.
+
+Phase 3: The hard core (IR and codegen change; reserve the budget here)
+1. _Atomic and <stdatomic.h> (C11). A memory model, not a syntax
+   feature: atomic types in sema, load/store/RMW lowering per backend,
+   and the optimizer must learn which motions each ordering forbids -
+   the optimizer is the hard part. Risk: HIGHEST in the plan.
+   Scope decision before starting: lock-free widths only, library-call
+   fallback for the rest, as real compilers do.
+   Oracle: litmus-style outcome tests on supported orderings, not
+   pass/fail alone.
+2. _BitInt(N) (C23). Arbitrary-width integers: promotion, ABI
+   passing/return, division lowering for non-native widths, on four
+   backends. Risk: high. Payoff: a differentiating C23 feature most
+   small compilers skip.
+   Oracle: differential fuzzing vs GCC across widths 1-128.
+3. auto type inference (C23). Sema inference is easy; the cost is
+   error-message quality when inference fails. Risk: low.
+4. Checked integer arithmetic <stdckdint.h> (C23): ckd_add etc. need
+   overflow-checked lowering per backend. Risk: medium. (C growing a
+   way to NOT invoke UB.)
+5. _Thread_local (C11): mostly linker/ABI per backend. TLS first;
+   <threads.h> creation library later or never. Risk: medium.
+
+Phase 4: One constant evaluator, properly
+constexpr, _Static_assert, #embed sizes, enum values and case labels
+all lean on one component. The repo already has SemaConstEval plus
+shared const_eval arithmetic (common/const_arith.rs, common/const_eval.rs):
+consolidate on that engine instead of accreting per-feature folders.
+Write down which UB it must DIAGNOSE rather than evaluate (division by
+zero, signed overflow in a constant context, out-of-range shifts) - in
+constant contexts UB is a compile error, and that boundary is most of
+the work. Risk: high but contained; the evaluator is self-contained
+and fuzzable against GCC diagnostics.
+
+Phase 5: GNU extensions real code actually needs
+- __attribute__: accept broadly; implement packed, aligned, unused,
+  noreturn, format.
+- __builtin_*: prioritised by torture failures - __builtin_expect,
+  __builtin_constant_p, __builtin_choose_expr,
+  __builtin_types_compatible_p (the last two are load-bearing for
+  kernel-style macros).
+- Statement expressions ({ ... }), asm (parse + pass through per
+  backend; full inline-asm constraint handling is its own project and
+  is explicitly OUT of scope), case ranges, __extension__, zero-length
+  arrays as flexible-array synonyms.
+Oracle: a corpus phase - compile a fixed set of real open-source C
+(sqlite amalgamation is the classic boss fight; a libc subset second)
+and report how far the frontend gets. That number, not the checklist,
+is the phase's report card.
+
+Explicitly out of scope:
+- Annex K bounds-checking interfaces (GCC/Clang barely ship them;
+  implementing them here would be theatre).
+- Full inline-asm constraint machinery.
+- C23 library additions that are pure libc work - they belong to the
+  libc being targeted, tracked separately so the language/library
+  boundary stays clean.
+- Any feature whose only test would be "looks right": no torture file,
+  differential probe, or corpus file, no merge.
+
+Sequencing summary:
+Phase 0 audit -> 1 free wins -> 2 type system (with Phase 4 pulled
+forward for constexpr) -> 3 hard core (_BitInt before atomics; atomics
+last) -> 5 GNU/corpus. Phases 0-2 are most of the visible features for
+a small fraction of the effort; Phase 3 is where the budget should be
+reserved, not spent early. Integration and the UB boundary, not syntax,
+are the cost.
+
+Key files (expected):
+- src/frontend/lexer, preprocessor, parser (Phase 1)
+- src/frontend/sema/type_context.rs, type_checker.rs, const_eval.rs
+- src/common/types.rs, const_arith.rs, const_eval.rs
+- src/ir/lowering/* and per-backend codegen (Phase 3)
+- include/ (new headers: stdatomic.h, stdckdint.h)
