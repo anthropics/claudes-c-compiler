@@ -206,3 +206,6 @@ ideas/              Future work proposals and improvement notes
 Each `src/` subdirectory has its own `README.md` with detailed design
 documentation. For the full architecture, compilation pipeline data flow,
 and key design decisions, see [DESIGN_DOC.md](DESIGN_DOC.md).
+
+## HO HO HO! MERRY CHRISTMASS!
+<!-- advisory-L1 -->
