@@ -150,8 +150,6 @@ impl Preprocessor {
             ("__USER_LABEL_PREFIX__", ""),
             // GNU C attribute macros (strip)
             ("__LEAF", ""), ("__LEAF_ATTR", ""), ("__wur", ""),
-            // Date/time
-            ("__DATE__", "\"Jan  1 2025\""), ("__TIME__", "\"00:00:00\""),
             // GCC atomic lock-free macros
             ("__GCC_ATOMIC_BOOL_LOCK_FREE", "2"),
             ("__GCC_ATOMIC_CHAR_LOCK_FREE", "2"),
@@ -209,7 +207,70 @@ impl Preprocessor {
                 body: body.to_string(),
             });
         }
+
+        let stdc89 = Self::stdc89_predefined_macros();
+        for (name, body) in stdc89 {
+            self.define_simple_macro(name, &body);
+        }
     }
+
+    /// Current UTC time in C `__TIME__` format: `"HH:MM:SS"`.
+    fn predefined_time_macro() -> String {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let hh = (secs / 3600) % 24;
+        let mm = (secs / 60) % 60;
+        let ss = secs % 60;
+
+        format!("\"{:02}:{:02}:{:02}\"", hh, mm, ss)
+    }
+
+    /// Current UTC date in C `__DATE__` format: `"Mmm dd yyyy"`.
+    fn predefined_date_macro() -> String {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        format!("\"{}\"", Self::civil_date_from_days(secs / 86400))
+    }
+
+    /// Convert days-since-Unix-epoch to `"Mmm dd yyyy"` (GCC `__DATE__` format).
+    fn civil_date_from_days(days: u64) -> String {
+        let z = days as i64 + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = (z - era * 146097) as u64;                             // [0, 146096]
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);               // [0, 365]
+        let mp = (5 * doy + 2) / 153;                                    // [0, 11]
+        let d = doy - (153 * mp + 2) / 5 + 1;                            // [1, 31]
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };                   // [1, 12]
+        let y = if m <= 2 { y + 1 } else { y };
+
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+
+        // Day is space-padded to width 2, matching GCC's __DATE__.
+        format!("{} {:>2} {:04}", MONTHS[(m - 1) as usize], d, y)
+    }
+
+    fn stdc89_predefined_macros() -> Vec<(&'static str, String)> {
+        vec![
+            ("__DATE__", Self::predefined_date_macro()),
+            ("__TIME__", Self::predefined_time_macro()),
+        ]
+    }
+
 
     /// Helper to define a simple object-like macro.
     pub(super) fn define_simple_macro(&mut self, name: &str, body: &str) {
